@@ -1,0 +1,19 @@
+Proximity (proximity_value > 50) triggers process_ongoing = 1.
+Motor 2 (PA1, PB3) stops (PWM = 0).
+Stepper: 10 steps forward (~6 ms).
+Delay: 1 second.
+Relay Module 01 (PB10): LOW (ON).
+Delay: 1 second.
+Stepper: 50 steps forward (~30 ms).
+Delay: 1 second.
+Relay Module 01: HIGH (OFF).
+Delay: 1 second.
+Relay Module 01: LOW (ON).
+Delay: 1 second.
+Stepper: 60 steps forward (~36 ms).
+Delay: 1 second.
+Relay Module 01: HIGH (OFF).
+Delay: 1 second.
+Wait for PC13 press.
+On press: Print "PC13: Pressed", activate Relay Module 02 (PB11 LOW), delay 1 second, deactivate Relay Module 02 (PB11 HIGH).
+Reset flags and process_ongoing, resume main loop.

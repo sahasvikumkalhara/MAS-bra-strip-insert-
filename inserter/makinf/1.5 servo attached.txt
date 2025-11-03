@@ -1,0 +1,191 @@
+// ESP32 Motor Control with Sensor and Servo Project
+// Motor 1: Continuous running at 40% speed
+// Motor 2: Stops after detecting falling edge then rising edge on D19, then toggles
+// Servo: 90° when Motor 2 ON, 10° when Motor 2 OFF
+
+// Pin definitions
+const int SENSOR_PIN = 19;    // Digital sensor input
+const int IN1_PIN = 26;       // Motor 2 direction control
+const int IN3_PIN = 27;       // Motor 1 direction control  
+const int ENA_PIN = 25;       // Motor 2 speed control (PWM)
+const int ENB_PIN = 33;       // Motor 1 speed control (PWM)
+const int SERVO_PIN = 4;      // Servo control pin
+
+// PWM settings
+const int PWM_FREQ = 1000;    // 1kHz frequency for motors
+const int PWM_RESOLUTION = 8; // 8-bit resolution (0-255)
+const int SERVO_FREQ = 50;    // 50Hz for servo
+const int SERVO_RESOLUTION = 16; // 16-bit resolution for servo
+
+// Motor speeds (0-255)
+const int MOTOR1_SPEED = 102; // 40% of 255 = ~102
+const int MOTOR2_SPEED = 255; // Full speed when running
+
+// Servo positions
+const int SERVO_ON_ANGLE = 90;   // Servo angle when Motor 2 is ON
+const int SERVO_OFF_ANGLE = 50;  // Servo angle when Motor 2 is OFF
+
+// Servo PWM values (calculated for 50Hz, 16-bit resolution)
+const int SERVO_MIN_PULSE = 1638;  // ~0.5ms pulse width for 0°
+const int SERVO_MAX_PULSE = 8192;  // ~2.5ms pulse width for 180°
+
+// State variables
+volatile bool sensorState = false;
+volatile bool lastSensorState = false;
+volatile bool fallingDetected = false;
+volatile bool motor2Running = true;
+volatile bool initialSequenceCompleted = false; // Track if initial sequence is done
+
+void setup() {
+  Serial.begin(115200);
+  Serial.println("ESP32 Motor Control System Starting...");
+  
+  // Initialize pins
+  pinMode(SENSOR_PIN, INPUT_PULLUP);
+  pinMode(IN1_PIN, OUTPUT);
+  pinMode(IN3_PIN, OUTPUT);
+  
+  // Setup PWM channels (newer ESP32 core syntax)
+  ledcAttach(ENA_PIN, PWM_FREQ, PWM_RESOLUTION);
+  ledcAttach(ENB_PIN, PWM_FREQ, PWM_RESOLUTION);
+  ledcAttach(SERVO_PIN, SERVO_FREQ, SERVO_RESOLUTION);
+  
+  // Initialize servo to ON position (90°)
+  writeServo(SERVO_ON_ANGLE);
+  
+  // Initialize motor directions (both forward)
+  digitalWrite(IN1_PIN, HIGH); // Motor 2 forward
+  digitalWrite(IN3_PIN, HIGH); // Motor 1 forward
+  
+  // Start motors
+  ledcWrite(ENA_PIN, MOTOR2_SPEED); // Motor 2 at full speed
+  ledcWrite(ENB_PIN, MOTOR1_SPEED); // Motor 1 at 40% speed
+  
+  // Initialize sensor state
+  lastSensorState = digitalRead(SENSOR_PIN);
+  
+  Serial.println("System initialized:");
+  Serial.println("- Motor 1: Running continuously at 40% speed");
+  Serial.println("- Motor 2: Running, will stop after falling->rising edge sequence");
+  Serial.println("- Servo: 90° when Motor 2 ON, 10° when Motor 2 OFF");
+  Serial.println("- Sensor monitoring on pin D19");
+}
+
+void loop() {
+  // Read current sensor state
+  sensorState = digitalRead(SENSOR_PIN);
+  
+  // Check for state changes
+  if (sensorState != lastSensorState) {
+    
+    if (!initialSequenceCompleted) {
+      // INITIAL PROCESS: Wait for falling edge then rising edge to stop Motor 2
+      
+      // Falling edge detected (HIGH to LOW)
+      if (lastSensorState == HIGH && sensorState == LOW) {
+        fallingDetected = true;
+        Serial.println("Initial Process - Falling edge detected on D19");
+      }
+      
+      // Rising edge detected (LOW to HIGH) after falling edge
+      if (lastSensorState == LOW && sensorState == HIGH && fallingDetected) {
+        Serial.println("Initial Process - Rising edge detected on D19 - Stopping Motor 2");
+        
+        // Stop Motor 2
+        ledcWrite(ENA_PIN, 0);
+        motor2Running = false;
+        
+        // Move servo to OFF position (10°)
+        writeServo(SERVO_OFF_ANGLE);
+        Serial.println("Servo moved to 10° (Motor 2 OFF)");
+        
+        // Mark initial sequence as completed
+        initialSequenceCompleted = true;
+        fallingDetected = false;
+        
+        Serial.println("Initial sequence completed. Motor 2 stopped.");
+        Serial.println("Now Motor 2 will toggle: OFF on rising edge, ON on falling edge");
+      }
+    } 
+    else {
+      // SECOND PROCESS: Toggle Motor 2 on every edge after initial sequence
+      
+      // Rising edge (LOW to HIGH) - Turn OFF Motor 2
+      if (lastSensorState == LOW && sensorState == HIGH) {
+        Serial.println("Toggle Process - Rising edge detected - Turning OFF Motor 2");
+        ledcWrite(ENA_PIN, 0);
+        motor2Running = false;
+        
+        // Move servo to OFF position (10°)
+        writeServo(SERVO_OFF_ANGLE);
+        Serial.println("Servo moved to 10° (Motor 2 OFF)");
+      }
+      
+      // Falling edge (HIGH to LOW) - Turn ON Motor 2
+      if (lastSensorState == HIGH && sensorState == LOW) {
+        Serial.println("Toggle Process - Falling edge detected - Turning ON Motor 2");
+        ledcWrite(ENA_PIN, MOTOR2_SPEED);
+        motor2Running = true;
+        
+        // Move servo to ON position (90°)
+        writeServo(SERVO_ON_ANGLE);
+        Serial.println("Servo moved to 90° (Motor 2 ON)");
+      }
+    }
+    
+    // Update last state
+    lastSensorState = sensorState;
+  }
+  
+  // Motor 1 always runs at 40% speed (no change needed)
+  // Motor 2 state is controlled by sensor logic above
+  
+  // Optional: Print status every 2 seconds
+  static unsigned long lastPrint = 0;
+  if (millis() - lastPrint > 2000) {
+    Serial.print("Status - Motor 1: Running (40%), Motor 2: ");
+    Serial.print(motor2Running ? "Running" : "Stopped");
+    Serial.print(", Sensor: ");
+    Serial.print(sensorState ? "HIGH" : "LOW");
+    Serial.print(", Phase: ");
+    Serial.println(initialSequenceCompleted ? "Toggle Mode" : "Initial Sequence");
+    lastPrint = millis();
+  }
+  
+  delay(10); // Small delay for stability
+}
+
+// Function to control servo using built-in PWM
+void writeServo(int angle) {
+  // Constrain angle to 0-180 degrees
+  angle = constrain(angle, 0, 180);
+  
+  // Convert angle to PWM value
+  // For 50Hz (20ms period) with 16-bit resolution:
+  // 0° = ~0.5ms pulse = 1638 counts
+  // 180° = ~2.5ms pulse = 8192 counts
+  int pwmValue = map(angle, 0, 180, SERVO_MIN_PULSE, SERVO_MAX_PULSE);
+  
+  ledcWrite(SERVO_PIN, pwmValue);
+}
+
+// Optional: Function to restart the entire system (reset to initial state)
+void restartSystem() {
+  motor2Running = true;
+  fallingDetected = false;
+  initialSequenceCompleted = false;
+  ledcWrite(ENA_PIN, MOTOR2_SPEED);
+  writeServo(SERVO_ON_ANGLE); // Reset servo to 90° (Motor 2 ON)
+  Serial.println("System restarted - Back to initial sequence mode");
+  Serial.println("Servo moved to 90° (Motor 2 ON)");
+}
+
+// Optional: Function to change motor speeds
+void setMotorSpeeds(int motor1Speed, int motor2Speed) {
+  ledcWrite(ENB_PIN, motor1Speed);
+  if (motor2Running) {
+    ledcWrite(ENA_PIN, motor2Speed);
+  }
+  Serial.printf("Motor speeds updated - Motor 1: %d, Motor 2: %d\n", 
+                motor1Speed, motor2Speed);
+}

@@ -1,0 +1,247 @@
+#include "stm32f1xx_hal.h"
+#include <stdio.h>
+#include <string.h>
+
+/* ADC and UART handles */
+ADC_HandleTypeDef hadc1;
+UART_HandleTypeDef huart1;
+
+/* Function prototypes */
+void SystemClock_Config(void);
+void MX_GPIO_Init(void);
+void MX_ADC1_Init(void);
+void MX_USART1_UART_Init(void);
+void Error_Handler(void);
+void UART_TransmitStr(char* str);
+
+/* ADC buffer for two channels */
+uint16_t adc_values[2] = {0};
+
+int main(void)
+{
+  /* Initialize HAL */
+  HAL_Init();
+
+  /* Configure system clock */
+  SystemClock_Config();
+
+  /* Initialize peripherals */
+  MX_GPIO_Init();
+  MX_ADC1_Init();
+  MX_USART1_UART_Init();
+
+  /* Calibrate ADC */
+  if (HAL_ADCEx_Calibration_Start(&hadc1) != HAL_OK)
+  {
+    UART_TransmitStr("ADC Calibration Failed\r\n");
+    Error_Handler();
+  }
+
+  /* Start ADC in continuous mode */
+  if (HAL_ADC_Start(&hadc1) != HAL_OK)
+  {
+    UART_TransmitStr("ADC Start Failed\r\n");
+    Error_Handler();
+  }
+
+  char buffer[64];
+  char rx_char;
+
+  /* Initial message */
+  sprintf(buffer, "ADC Test: Potentiometers on PB1 (Ch9) and PA6 (Ch6)\r\n");
+  UART_TransmitStr(buffer);
+
+  while (1)
+  {
+    /* Wait for conversion completion */
+    if (HAL_ADC_PollForConversion(&hadc1, 100) == HAL_OK)
+    {
+      /* Read both channels in sequence */
+      adc_values[0] = HAL_ADC_GetValue(&hadc1); // PB1 (Channel 9)
+      HAL_ADC_PollForConversion(&hadc1, 100);
+      adc_values[1] = HAL_ADC_GetValue(&hadc1); // PA6 (Channel 6)
+      
+      /* Restart conversion for continuous mode */
+      HAL_ADC_Start(&hadc1);
+
+      /* Send ADC values to UART */
+      sprintf(buffer, "Pot1 (PB1): %u, Pot2 (PA6): %u\r\n", adc_values[0], adc_values[1]);
+      UART_TransmitStr(buffer);
+    }
+    else
+    {
+      UART_TransmitStr("ADC Conversion Timeout\r\n");
+    }
+
+    /* Echo received character (if any) */
+    if (HAL_UART_Receive(&huart1, (uint8_t*)&rx_char, 1, 10) == HAL_OK)
+    {
+      HAL_UART_Transmit(&huart1, (uint8_t*)&rx_char, 1, HAL_MAX_DELAY);
+    }
+
+    /* Delay to avoid flooding */
+    HAL_Delay(500);
+  }
+}
+
+/* System Clock Configuration */
+void SystemClock_Config(void)
+{
+  RCC_OscInitTypeDef RCC_OscInitStruct = {0};
+  RCC_ClkInitTypeDef RCC_ClkInitStruct = {0};
+  RCC_PeriphCLKInitTypeDef PeriphClkInit = {0};
+
+  RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSE;
+  RCC_OscInitStruct.HSEState = RCC_HSE_ON;
+  RCC_OscInitStruct.HSEPredivValue = RCC_HSE_PREDIV_DIV1;
+  RCC_OscInitStruct.PLL.PLLState = RCC_PLL_ON;
+  RCC_OscInitStruct.PLL.PLLSource = RCC_PLLSOURCE_HSE;
+  RCC_OscInitStruct.PLL.PLLMUL = RCC_PLL_MUL9;
+  if (HAL_RCC_OscConfig(&RCC_OscInitStruct) != HAL_OK)
+  {
+    Error_Handler();
+  }
+
+  RCC_ClkInitStruct.ClockType = RCC_CLOCKTYPE_HCLK | RCC_CLOCKTYPE_SYSCLK
+                              | RCC_CLOCKTYPE_PCLK1 | RCC_CLOCKTYPE_PCLK2;
+  RCC_ClkInitStruct.SYSCLKSource = RCC_SYSCLKSOURCE_PLLCLK;
+  RCC_ClkInitStruct.AHBCLKDivider = RCC_SYSCLK_DIV1;
+  RCC_ClkInitStruct.APB1CLKDivider = RCC_HCLK_DIV2;
+  RCC_ClkInitStruct.APB2CLKDivider = RCC_HCLK_DIV1;
+  if (HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_2) != HAL_OK)
+  {
+    Error_Handler();
+  }
+
+  PeriphClkInit.PeriphClockSelection = RCC_PERIPHCLK_ADC;
+  PeriphClkInit.AdcClockSelection = RCC_ADCPCLK2_DIV6; // 12 MHz ADC clock
+  if (HAL_RCCEx_PeriphCLKConfig(&PeriphClkInit) != HAL_OK)
+  {
+    Error_Handler();
+  }
+}
+
+/* ADC1 Initialization */
+void MX_ADC1_Init(void)
+{
+  ADC_ChannelConfTypeDef sConfig = {0};
+
+  hadc1.Instance = ADC1;
+  hadc1.Init.ScanConvMode = ENABLE;
+  hadc1.Init.ContinuousConvMode = ENABLE;
+  hadc1.Init.DiscontinuousConvMode = DISABLE;
+  hadc1.Init.ExternalTrigConv = ADC_SOFTWARE_START;
+  hadc1.Init.DataAlign = ADC_DATAALIGN_RIGHT;
+  hadc1.Init.NbrOfConversion = 2; // Two channels
+  if (HAL_ADC_Init(&hadc1) != HAL_OK)
+  {
+    UART_TransmitStr("ADC Init Failed\r\n");
+    Error_Handler();
+  }
+
+  /* Configure channels with increased sampling time */
+  sConfig.SamplingTime = ADC_SAMPLETIME_239CYCLES_5; // Longer sampling for stability
+
+  /* Channel 9: PB1 */
+  sConfig.Channel = ADC_CHANNEL_9;
+  sConfig.Rank = 1;
+  if (HAL_ADC_ConfigChannel(&hadc1, &sConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+
+  /* Channel 6: PA6 */
+  sConfig.Channel = ADC_CHANNEL_6;
+  sConfig.Rank = 2;
+  if (HAL_ADC_ConfigChannel(&hadc1, &sConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+}
+
+/* USART1 Initialization */
+void MX_USART1_UART_Init(void)
+{
+  huart1.Instance = USART1;
+  huart1.Init.BaudRate = 9600;
+  huart1.Init.WordLength = UART_WORDLENGTH_8B;
+  huart1.Init.StopBits = UART_STOPBITS_1;
+  huart1.Init.Parity = UART_PARITY_NONE;
+  huart1.Init.Mode = UART_MODE_TX_RX;
+  huart1.Init.HwFlowCtl = UART_HWCONTROL_NONE;
+  huart1.Init.OverSampling = UART_OVERSAMPLING_16;
+  if (HAL_UART_Init(&huart1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+}
+
+/* GPIO Initialization */
+void MX_GPIO_Init(void)
+{
+  __HAL_RCC_GPIOA_CLK_ENABLE();
+  __HAL_RCC_GPIOB_CLK_ENABLE();
+  __HAL_RCC_USART1_CLK_ENABLE();
+  __HAL_RCC_ADC1_CLK_ENABLE();
+
+  GPIO_InitTypeDef GPIO_InitStruct = {0};
+
+  /* PA9 (TX) */
+  GPIO_InitStruct.Pin = GPIO_PIN_9;
+  GPIO_InitStruct.Mode = GPIO_MODE_AF_PP;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_HIGH;
+  HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+
+  /* PA10 (RX) */
+  GPIO_InitStruct.Pin = GPIO_PIN_10;
+  GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+
+  /* PB1 and PA6 as analog inputs */
+  GPIO_InitStruct.Pin = GPIO_PIN_1;
+  GPIO_InitStruct.Mode = GPIO_MODE_ANALOG;
+  HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
+
+  GPIO_InitStruct.Pin = GPIO_PIN_6;
+  GPIO_InitStruct.Mode = GPIO_MODE_ANALOG;
+  HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+}
+
+/* UART Transmit Wrapper */
+void UART_TransmitStr(char* str)
+{
+  HAL_UART_Transmit(&huart1, (uint8_t*)str, strlen(str), HAL_MAX_DELAY);
+}
+
+/* Error Handler */
+void Error_Handler(void)
+{
+  UART_TransmitStr("Error Occurred\r\n");
+  while (1)
+  {
+  }
+}
+
+/* Optional: DMA-based ADC (uncomment to use) */
+/*
+void MX_DMA_Init(void)
+{
+  __HAL_RCC_DMA1_CLK_ENABLE();
+  DMA_HandleTypeDef hdma_adc1;
+  hdma_adc1.Instance = DMA1_Channel1;
+  hdma_adc1.Init.Direction = DMA_PERIPH_TO_MEMORY;
+  hdma_adc1.Init.PeriphInc = DMA_PINC_DISABLE;
+  hdma_adc1.Init.MemInc = DMA_MINC_ENABLE;
+  hdma_adc1.Init.PeriphDataAlignment = DMA_PDATAALIGN_HALFWORD;
+  hdma_adc1.Init.MemDataAlignment = DMA_MDATAALIGN_HALFWORD;
+  hdma_adc1.Init.Mode = DMA_CIRCULAR;
+  hdma_adc1.Init.Priority = DMA_PRIORITY_HIGH;
+  if (HAL_DMA_Init(&hdma_adc1) != HAL_OK) Error_Handler();
+  __HAL_LINKDMA(&hadc1, DMA_Handle, hdma_adc1);
+}
+void HAL_ADC_ConvCpltCallback(ADC_HandleTypeDef* hadc)
+{
+  // ADC values are already in adc_values[]
+}
+*/

@@ -1,0 +1,369 @@
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <freertos/semphr.h>
+
+// Pin definitions based on provided mapping
+#define MOTOR1_DIR_PIN    27    // D27 - Motor 1 Direction (IN1)
+#define MOTOR2_DIR_PIN    26    // D26 - Motor 2 Direction (IN3)  
+#define MOTOR1_PWM_PIN    33    // D33 - Motor 1 PWM (ENA)
+#define MOTOR2_PWM_PIN    25    // D25 - Motor 2 PWM (ENB)
+
+#define STEPPER_STEP_PIN  17    // D17 - Stepper Step
+#define STEPPER_DIR_PIN   16    // D16 - Stepper Direction
+
+#define RELAY1_PIN        23    // D23 - Relay Module 01 (Low trigger)
+#define RELAY2_PIN        32    // D32 relay Module 02 (Low trigger)
+
+#define BUTTON1_PIN       19    // D19 - Push Button 1 (external pull-down) - Sensor PIN
+#define BUTTON2_PIN       18    // D18 - Push Button 2 (external pull-up)
+
+#define POT1_PIN          13    // D13 - Potentiometer 1 (ADC)
+#define POT2_PIN          14    // D14 - Potentiometer 2 (ADC)
+
+// PWM settings
+#define PWM_FREQ          1000  // 1kHz PWM frequency
+#define PWM_RESOLUTION    8     // 8-bit resolution (0-255)
+#define PWM_CHANNEL_1     0     // PWM channel for Motor 1
+#define PWM_CHANNEL_2     1     // PWM channel for Motor 2
+
+// Global variables for Task 1
+uint8_t process_ongoing = 0;
+uint8_t stepper_completed = 0;
+uint8_t relay_activated = 0;
+uint8_t second_stepper_completed = 0;
+uint8_t relay_deactivated = 0;
+uint8_t third_stepper_completed = 0;
+uint8_t final_relay_deactivated = 0;
+uint8_t button_pressed = 0;
+uint8_t motor2_stopped_reported = 0;
+
+// Mutex for Serial output
+SemaphoreHandle_t serialMutex;
+
+// Function prototypes
+void setMotorSpeed(uint8_t pin, uint16_t speed);
+void stepMotor(uint8_t direction, uint16_t steps);
+void activateRelay1();
+void deactivateRelay1();
+void activateRelay2();
+void deactivateRelay2();
+
+// Task 1: Machine Process
+void taskMachineProcess(void *pvParameters) {
+  uint16_t adc_value1, adc_value2, speed1, speed2;
+  char buffer[256];
+
+  while (1) {
+    // Always read potentiometer for Motor 1 and control it
+    adc_value1 = analogRead(POT1_PIN);
+    speed1 = map(adc_value1, 0, 4095, 0, 100);  // Convert to 0-100%
+    setMotorSpeed(MOTOR1_PWM_PIN, speed1);
+
+    // Check if push button press on BUTTON1_PIN triggers process_ongoing
+    if (!process_ongoing && digitalRead(BUTTON1_PIN) == HIGH) {
+      process_ongoing = 1;
+      // Reset all flags
+      stepper_completed = 0;
+      relay_activated = 0;
+      second_stepper_completed = 0;
+      relay_deactivated = 0;
+      third_stepper_completed = 0;
+      final_relay_deactivated = 0;
+      button_pressed = 0;
+      motor2_stopped_reported = 0;
+      if (xSemaphoreTake(serialMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        Serial.println("Process triggered by push button press on D19!");
+        xSemaphoreGive(serialMutex);
+      }
+    }
+
+    if (!process_ongoing) {
+      // Normal mode - control Motor 2 based on potentiometer
+      adc_value2 = analogRead(POT2_PIN);
+      speed2 = map(adc_value2, 0, 4095, 0, 100);  // Convert to 0-100%
+      setMotorSpeed(MOTOR2_PWM_PIN, speed2);
+
+      if (xSemaphoreTake(serialMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        sprintf(buffer, "Motor 2 ON (Speed: %u%%)", speed2);
+        Serial.println(buffer);
+        sprintf(buffer, "NORMAL MODE - Motor 1: ADC (D13): %u, Speed: %u%% | Motor 2: ADC (D14): %u, Speed: %u%%",
+                adc_value1, speed1, adc_value2, speed2);
+        Serial.println(buffer);
+        xSemaphoreGive(serialMutex);
+      }
+    } else {
+      // Alternative process when process_ongoing is true
+      setMotorSpeed(MOTOR2_PWM_PIN, 0);  // Turn off Motor 2
+      if (!motor2_stopped_reported) {
+        if (xSemaphoreTake(serialMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+          Serial.println("Motor 2 STOPPED (process_ongoing = true)");
+          xSemaphoreGive(serialMutex);
+        }
+        motor2_stopped_reported = 1;
+      }
+
+      // First stepper motor rotation: 10 steps forward
+      if (!stepper_completed) {
+        stepMotor(1, 10);  // Forward, 10 steps
+        stepper_completed = 1;
+        if (xSemaphoreTake(serialMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+          Serial.println("Delaying 1 second before relay activation...");
+          xSemaphoreGive(serialMutex);
+        }
+        vTaskDelay(pdMS_TO_TICKS(1000));
+      }
+
+      // Activate Relay Module 01 after first stepper completion and delay
+      if (stepper_completed && !relay_activated) {
+        activateRelay1();
+        relay_activated = 1;
+        if (xSemaphoreTake(serialMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+          Serial.println("Delaying 1 second before second stepper rotation...");
+          xSemaphoreGive(serialMutex);
+        }
+        vTaskDelay(pdMS_TO_TICKS(1000));
+      }
+
+      // Second stepper motor rotation: 2500 steps forward
+      if (relay_activated && !second_stepper_completed) {
+        stepMotor(1, 2500);  // Forward, 2500 steps
+        second_stepper_completed = 1;
+        if (xSemaphoreTake(serialMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+          Serial.println("Delaying 1 second before third stepper rotation...");
+          xSemaphoreGive(serialMutex);
+        }
+        vTaskDelay(pdMS_TO_TICKS(1000));
+      }
+
+      // Deactivate Relay Module 01 after second stepper and delay
+      if (second_stepper_completed && !relay_deactivated) {
+        deactivateRelay1();
+        relay_deactivated = 1;
+        if (xSemaphoreTake(serialMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+          Serial.println("Delaying 1 second before third stepper rotation...");
+          xSemaphoreGive(serialMutex);
+        }
+        vTaskDelay(pdMS_TO_TICKS(1000));
+      }
+
+      // Reactivate Relay Module 01 before third stepper
+      if (relay_deactivated && !third_stepper_completed) {
+        activateRelay1();
+        if (xSemaphoreTake(serialMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+          Serial.println("Delaying 1 second...");
+          xSemaphoreGive(serialMutex);
+        }
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        stepMotor(1, 2500);  // Forward, 2500 steps
+        third_stepper_completed = 1;
+        if (xSemaphoreTake(serialMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+          Serial.println("Delaying 1 second...");
+          xSemaphoreGive(serialMutex);
+        }
+        vTaskDelay(pdMS_TO_TICKS(1000));
+      }
+
+      // Final Relay Module 01 deactivation
+      if (third_stepper_completed && !final_relay_deactivated) {
+        deactivateRelay1();
+        final_relay_deactivated = 1;
+        if (xSemaphoreTake(serialMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+          Serial.println("Delaying 1 second after relay deactivation...");
+          xSemaphoreGive(serialMutex);
+        }
+        vTaskDelay(pdMS_TO_TICKS(1000));
+      }
+
+      // Wait for push button press on BUTTON2_PIN and control Relay Module 02
+      if (final_relay_deactivated && !button_pressed) {
+        if (xSemaphoreTake(serialMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+          Serial.println("Waiting for push button press on D18...");
+          xSemaphoreGive(serialMutex);
+        }
+        while (digitalRead(BUTTON2_PIN) != LOW) {  // LOW because of pull-up
+          vTaskDelay(pdMS_TO_TICKS(10));
+        }
+        if (xSemaphoreTake(serialMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+          Serial.println("D18: Pressed");
+          xSemaphoreGive(serialMutex);
+        }
+        activateRelay2();
+        if (xSemaphoreTake(serialMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+          Serial.println("Delaying 2 seconds after relay 2 activation...");
+          xSemaphoreGive(serialMutex);
+        }
+        vTaskDelay(pdMS_TO_TICKS(2000));
+        deactivateRelay2();
+        button_pressed = 1;
+
+        // Reset process to allow new button trigger
+        process_ongoing = 0;
+        stepper_completed = 0;
+        relay_activated = 0;
+        second_stepper_completed = 0;
+        relay_deactivated = 0;
+        third_stepper_completed = 0;
+        final_relay_deactivated = 0;
+        button_pressed = 0;
+        motor2_stopped_reported = 0;
+      }
+
+      // Print status
+      if (!button_pressed) {
+        if (xSemaphoreTake(serialMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+          sprintf(buffer, "PROCESS MODE - Motor 1: ADC (D13): %u, Speed: %u%% | Motor 2: OFF | Stepper 1: %s | Stepper 2: %s | Stepper 3: %s | Relay 1: %s",
+                  adc_value1, speed1,
+                  stepper_completed ? "Done" : "Running",
+                  second_stepper_completed ? "Done" : "Running",
+                  third_stepper_completed ? "Done" : "Running",
+                  final_relay_deactivated ? "OFF" : (relay_activated ? (relay_deactivated ? "ON" : "OFF") : "OFF"));
+          Serial.println(buffer);
+          xSemaphoreGive(serialMutex);
+        }
+      }
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(500));  // Update every 500 ms
+  }
+}
+
+// Task 2: Loading Mechanism (Placeholder)
+void taskLoadingMechanism(void *pvParameters) {
+  while (1) {
+    // Placeholder for loading mechanism logic
+    // TODO: Add code to control the loading mechanism
+    // Example: Control additional motors, servos, or sensors
+    // Example: Read additional inputs or control outputs
+    if (xSemaphoreTake(serialMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+      Serial.println("Task 2: Loading mechanism running (placeholder)...");
+      xSemaphoreGive(serialMutex);
+    }
+
+    // TODO: Replace with actual loading mechanism logic
+    vTaskDelay(pdMS_TO_TICKS(1000));  // Placeholder delay (1 second)
+  }
+}
+
+// Function to set motor speed (0-100%)
+void setMotorSpeed(uint8_t pin, uint16_t speed) {
+  if (speed > 100) speed = 100;
+  uint16_t pwm_value = map(speed, 0, 100, 0, 255);  // Convert to 8-bit PWM
+  ledcWrite(pin, pwm_value);
+}
+
+// Function to step the stepper motor
+void stepMotor(uint8_t direction, uint16_t steps) {
+  char buffer[64];
+  digitalWrite(STEPPER_DIR_PIN, direction ? HIGH : LOW);
+  if (xSemaphoreTake(serialMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+    sprintf(buffer, "STEPPER: Starting %u steps %s...", steps, direction ? "Forward" : "Reverse");
+    Serial.println(buffer);
+    xSemaphoreGive(serialMutex);
+  }
+
+  for (uint16_t i = 1; i <= steps; i++) {
+    digitalWrite(STEPPER_STEP_PIN, HIGH);
+    delayMicroseconds(300);  // 300 us pulse width
+    digitalWrite(STEPPER_STEP_PIN, LOW);
+    delayMicroseconds(300);  // 300 us delay between steps
+  }
+
+  if (xSemaphoreTake(serialMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+    sprintf(buffer, "STEPPER: Completed %u steps %s", steps, direction ? "Forward" : "Reverse");
+    Serial.println(buffer);
+    xSemaphoreGive(serialMutex);
+  }
+}
+
+// Relay control functions
+void activateRelay1() {
+  digitalWrite(RELAY1_PIN, LOW);  // LOW trigger to activate
+  if (xSemaphoreTake(serialMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+    Serial.println("RELAY MODULE 01: ACTIVATED (LOW trigger)");
+    xSemaphoreGive(serialMutex);
+  }
+}
+
+void deactivateRelay1() {
+  digitalWrite(RELAY1_PIN, HIGH);  // HIGH to deactivate
+  if (xSemaphoreTake(serialMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+    Serial.println("RELAY MODULE 01: DEACTIVATED (HIGH state)");
+    xSemaphoreGive(serialMutex);
+  }
+}
+
+void activateRelay2() {
+  digitalWrite(RELAY2_PIN, LOW);  // LOW trigger to activate
+  if (xSemaphoreTake(serialMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+    Serial.println("RELAY MODULE 02: ACTIVATED (LOW trigger)");
+    xSemaphoreGive(serialMutex);
+  }
+}
+
+void deactivateRelay2() {
+  digitalWrite(RELAY2_PIN, HIGH);  // HIGH to deactivate
+  if (xSemaphoreTake(serialMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+    Serial.println("RELAY MODULE 02: DEACTIVATED (HIGH state)");
+    xSemaphoreGive(serialMutex);
+  }
+}
+
+void setup() {
+  Serial.begin(9600);
+
+  // Initialize GPIO pins
+  pinMode(MOTOR1_DIR_PIN, OUTPUT);
+  pinMode(MOTOR2_DIR_PIN, OUTPUT);
+  pinMode(STEPPER_STEP_PIN, OUTPUT);
+  pinMode(STEPPER_DIR_PIN, OUTPUT);
+  pinMode(RELAY1_PIN, OUTPUT);
+  pinMode(RELAY2_PIN, OUTPUT);
+  pinMode(BUTTON1_PIN, INPUT);
+  pinMode(BUTTON2_PIN, INPUT);
+
+  // Set initial states
+  digitalWrite(MOTOR1_DIR_PIN, HIGH);  // Motor 1 forward
+  digitalWrite(MOTOR2_DIR_PIN, HIGH);  // Motor 2 forward
+  digitalWrite(STEPPER_STEP_PIN, LOW);
+  digitalWrite(STEPPER_DIR_PIN, LOW);
+  digitalWrite(RELAY1_PIN, HIGH);      // Relay 1 OFF (high for low-trigger relay)
+  digitalWrite(RELAY2_PIN, HIGH);      // Relay 2 OFF (high for low-trigger relay)
+
+  // Configure PWM channels
+  ledcAttach(MOTOR1_PWM_PIN, PWM_FREQ, PWM_RESOLUTION);
+  ledcAttach(MOTOR2_PWM_PIN, PWM_FREQ, PWM_RESOLUTION);
+
+  // Create Serial mutex
+  serialMutex = xSemaphoreCreateMutex();
+  if (serialMutex == NULL) {
+    Serial.println("Failed to create Serial mutex!");
+    while (1);
+  }
+
+  // Create FreeRTOS tasks
+  xTaskCreatePinnedToCore(
+    taskMachineProcess,       // Task function
+    "MachineProcess",         // Task name
+    4096,                     // Stack size (bytes)
+    NULL,                     // Task parameters
+    1,                        // Priority
+    NULL,                     // Task handle
+    1                         // Core 1
+  );
+
+  xTaskCreatePinnedToCore(
+    taskLoadingMechanism,     // Task function
+    "LoadingMechanism",       // Task name
+    4096,                     // Stack size (bytes)
+    NULL,                     // Task parameters
+    1,                        // Priority
+    NULL,                     // Task handle
+    0                         // Core 0
+  );
+
+  Serial.println("Dual Motor Speed Control with Push Button Trigger Starting...");
+}
+
+void loop() {
+  // Empty: FreeRTOS tasks handle execution
+}

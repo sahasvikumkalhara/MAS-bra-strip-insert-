@@ -1,0 +1,602 @@
+/**
+  ******************************************************************************
+  * @file           : main.c
+  * @brief          : Control two DC motors' speeds via potentiometers (L298N, forward only)
+  *                   and read APDS-9960 proximity sensor via I2C1
+  ******************************************************************************
+  * @attention
+  *
+  * Copyright (c) 2025 STMicroelectronics.
+  * All rights reserved.
+  *
+  * This software is licensed under terms that can be found in the LICENSE file
+  * in the root directory of this software component.
+  * If no LICENSE file comes with this software, it is provided AS-IS.
+  *
+  ******************************************************************************
+  */
+/* Includes ------------------------------------------------------------------*/
+#include "main.h"
+#include <string.h>
+#include <stdio.h>
+
+/* Private defines -----------------------------------------------------------*/
+#define APDS9960_I2C_ADDR       0x39 << 1  // 7-bit address shifted for HAL
+#define APDS9960_ENABLE         0x80
+#define APDS9960_ATIME          0x81
+#define APDS9960_WTIME          0x83
+#define APDS9960_AILTL          0x84
+#define APDS9960_AILTH          0x85
+#define APDS9960_AIHTL          0x86
+#define APDS9960_AIHTH          0x87
+#define APDS9960_PILT           0x89
+#define APDS9960_PIHT           0x8B
+#define APDS9960_PERS           0x8C
+#define APDS9960_CONFIG1        0x8D
+#define APDS9960_PPULSE         0x8E
+#define APDS9960_CONTROL        0x8F
+#define APDS9960_ID             0x92
+#define APDS9960_STATUS         0x93
+#define APDS9960_CDATAL         0x94
+#define APDS9960_CDATAH         0x95
+#define APDS9960_RDATAL         0x96
+#define APDS9960_RDATAH         0x97
+#define APDS9960_GDATAL         0x98
+#define APDS9960_GDATAH         0x99
+#define APDS9960_BDATAL         0x9A
+#define APDS9960_BDATAH         0x9B
+#define APDS9960_PDATA          0x9C
+#define APDS9960_POFFSET_UR     0x9D
+#define APDS9960_POFFSET_DL     0x9E
+#define APDS9960_CONFIG2        0x90
+#define APDS9960_CONFIG3        0x9F
+
+/* APDS-9960 register values */
+#define APDS9960_PON            0x01
+#define APDS9960_AEN            0x02
+#define APDS9960_PEN            0x04
+#define APDS9960_WEN            0x08
+#define APDS9960_AIEN           0x10
+#define APDS9960_PIEN           0x20
+#define PGAIN_4X                0x08  // Proximity gain 4x
+
+/* Private variables ---------------------------------------------------------*/
+UART_HandleTypeDef huart1;
+TIM_HandleTypeDef htim2;
+ADC_HandleTypeDef hadc1;
+I2C_HandleTypeDef hi2c1;
+uint8_t proximity_value = 0;
+uint8_t process_ongoing = 0;  // Track process state
+uint8_t stepper_completed = 0; // Track if stepper motor has completed its 10 steps
+uint8_t relay_activated = 0;  // Track if relay has been activated
+
+/* Private function prototypes -----------------------------------------------*/
+void SystemClock_Config(void);
+static void MX_GPIO_Init(void);
+static void MX_USART1_UART_Init(void);
+static void MX_TIM2_Init(void);
+static void MX_ADC1_Init(void);
+static void MX_I2C1_Init(void);
+void UART_Print(char *msg);
+void Set_Motor_Speed(TIM_HandleTypeDef *htim, uint32_t channel, uint16_t speed);
+void Blink_LED(uint32_t duration);
+uint8_t APDS9960_ReadRegister(uint8_t reg);
+void APDS9960_WriteRegister(uint8_t reg, uint8_t value);
+uint8_t APDS9960_Init(void);
+uint8_t APDS9960_SetProximityGain(uint8_t gain);
+uint8_t APDS9960_EnableProximitySensor(void);
+uint8_t APDS9960_ReadProximity(uint8_t *proximity);
+void Step_Motor(uint8_t direction, uint16_t steps);
+void Activate_Relay(void);
+void Deactivate_Relay(void);
+
+/* Private user code ---------------------------------------------------------*/
+void UART_Print(char *msg) {
+    HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 200);
+}
+
+void Set_Motor_Speed(TIM_HandleTypeDef *htim, uint32_t channel, uint16_t speed) {
+    if (speed > 100) speed = 100; // Cap speed at 100%
+    uint16_t pwm_value = (speed * htim->Init.Period) / 100;
+    __HAL_TIM_SET_COMPARE(htim, channel, pwm_value);
+}
+
+void Blink_LED(uint32_t duration) {
+    if (!stepper_completed && process_ongoing) return; // Skip LED blink during stepper operation
+    HAL_GPIO_TogglePin(GPIOB, GPIO_PIN_5); // LED on PB5
+    HAL_Delay(200); // 200 ms pulse
+    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_5, GPIO_PIN_RESET); // LED off
+}
+
+uint8_t APDS9960_ReadRegister(uint8_t reg) {
+    uint8_t data;
+    HAL_StatusTypeDef status = HAL_I2C_Mem_Read(&hi2c1, APDS9960_I2C_ADDR, reg, I2C_MEMADD_SIZE_8BIT, &data, 1, 200);
+    if (status != HAL_OK) {
+        UART_Print("I2C Read Error\r\n");
+        return 0;
+    }
+    return data;
+}
+
+void APDS9960_WriteRegister(uint8_t reg, uint8_t value) {
+    HAL_StatusTypeDef status = HAL_I2C_Mem_Write(&hi2c1, APDS9960_I2C_ADDR, reg, I2C_MEMADD_SIZE_8BIT, &value, 1, 200);
+    if (status != HAL_OK) {
+        UART_Print("I2C Write Error\r\n");
+    }
+}
+
+uint8_t APDS9960_Init(void) {
+    uint8_t id;
+    id = APDS9960_ReadRegister(APDS9960_ID);
+    if ((id != 0xAB) && (id != 0x9C) && (id != 0xA8)) {
+        UART_Print("Invalid APDS-9960 ID\r\n");
+        return 0;
+    }
+    APDS9960_WriteRegister(APDS9960_ATIME, 0xFF); // 256ms
+    APDS9960_WriteRegister(APDS9960_WTIME, 0xFF); // 2.78ms
+    APDS9960_WriteRegister(APDS9960_PPULSE, 0x87); // 8 pulses, 16us
+    APDS9960_WriteRegister(APDS9960_CONTROL, 0x00); // No LED boost, 100mA
+    APDS9960_WriteRegister(APDS9960_CONFIG1, 0x60);
+    APDS9960_WriteRegister(APDS9960_CONFIG2, 0x01);
+    APDS9960_WriteRegister(APDS9960_CONFIG3, 0x00);
+    APDS9960_WriteRegister(APDS9960_PILT, 0x00);
+    APDS9960_WriteRegister(APDS9960_PIHT, 0x32);
+    APDS9960_WriteRegister(APDS9960_PERS, 0x11);
+    APDS9960_WriteRegister(APDS9960_ENABLE, APDS9960_PON);
+    HAL_Delay(10);
+    return 1;
+}
+
+uint8_t APDS9960_SetProximityGain(uint8_t gain) {
+    uint8_t val;
+    val = APDS9960_ReadRegister(APDS9960_CONTROL);
+    gain &= 0x0C;
+    val &= 0xF3;
+    val |= gain;
+    APDS9960_WriteRegister(APDS9960_CONTROL, val);
+    return 1;
+}
+
+uint8_t APDS9960_EnableProximitySensor(void) {
+    uint8_t val;
+    val = APDS9960_ReadRegister(APDS9960_ENABLE);
+    val |= APDS9960_PEN;
+    APDS9960_WriteRegister(APDS9960_ENABLE, val);
+    return 1;
+}
+
+uint8_t APDS9960_ReadProximity(uint8_t *proximity) {
+    *proximity = APDS9960_ReadRegister(APDS9960_PDATA);
+    return 1;
+}
+
+void Step_Motor(uint8_t direction, uint16_t steps) {
+    char buffer[64];
+    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_4, direction ? GPIO_PIN_SET : GPIO_PIN_RESET);
+    sprintf(buffer, "STEPPER: Starting %u steps %s...\r\n", steps, direction ? "Forward" : "Reverse");
+    UART_Print(buffer);
+
+    for (uint16_t i = 1; i <= steps; i++) {
+        HAL_GPIO_WritePin(GPIOB, GPIO_PIN_5, GPIO_PIN_SET); // Step high
+        HAL_Delay(1); // 1 ms pulse width
+        HAL_GPIO_WritePin(GPIOB, GPIO_PIN_5, GPIO_PIN_RESET); // Step low
+        HAL_Delay(1); // 1 ms delay between steps
+    }
+    sprintf(buffer, "STEPPER: Completed %u steps %s\r\n", steps, direction ? "Forward" : "Reverse");
+    UART_Print(buffer);
+}
+
+void Activate_Relay(void) {
+    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_10, GPIO_PIN_RESET); // LOW trigger to activate relay
+    UART_Print("RELAY MODULE 01: ACTIVATED (LOW trigger)\r\n");
+}
+
+void Deactivate_Relay(void) {
+    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_10, GPIO_PIN_SET); // HIGH to deactivate relay
+    UART_Print("RELAY MODULE 01: DEACTIVATED (HIGH state)\r\n");
+}
+
+/**
+  * @brief  The application entry point.
+  * @retval int
+  */
+int main(void)
+{
+    HAL_Init();
+    SystemClock_Config();
+    MX_GPIO_Init();
+    MX_USART1_UART_Init();
+    MX_TIM2_Init();
+    MX_ADC1_Init();
+    MX_I2C1_Init();
+
+    /* Calibrate ADC */
+    if (HAL_ADCEx_Calibration_Start(&hadc1) != HAL_OK) {
+        UART_Print("ADC Calibration Failed\r\n");
+        Error_Handler();
+    }
+
+    /* Initialize APDS-9960 proximity sensor */
+    UART_Print("Initializing APDS-9960...\r\n");
+    if (!APDS9960_Init()) {
+        UART_Print("APDS-9960 initialization failed\r\n");
+        Error_Handler();
+    }
+    if (!APDS9960_SetProximityGain(PGAIN_4X)) {
+        UART_Print("Failed to set proximity gain\r\n");
+        Error_Handler();
+    }
+    if (!APDS9960_EnableProximitySensor()) {
+        UART_Print("Failed to enable proximity sensor\r\n");
+        Error_Handler();
+    }
+    UART_Print("APDS-9960 initialized successfully\r\n");
+
+    /* Set motors to forward direction */
+    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_12, GPIO_PIN_SET); // IN1 (PB12) high for Motor 1
+    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_3, GPIO_PIN_SET); // IN3 (PB3) high for Motor 2
+
+    /* Start PWM on TIM2 Channels 1 and 2 */
+    if (HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_1) != HAL_OK) {
+        UART_Print("PWM Start Error (Motor 1)\r\n");
+        Error_Handler();
+    }
+    if (HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_2) != HAL_OK) {
+        UART_Print("PWM Start Error (Motor 2)\r\n");
+        Error_Handler();
+    }
+
+    UART_Print("Dual Motor Speed Control with Proximity Sensor Starting...\r\n");
+    char buffer[128];
+    uint16_t adc_value1, adc_value2, speed1, speed2;
+    static uint8_t motor2_stopped_reported = 0; // Flag to avoid repeated UART messages
+
+    while (1)
+    {
+        /* Always read potentiometer for Motor 1 (PB1, Channel 9) and control it */
+        HAL_ADC_ConfigChannel(&hadc1, &(ADC_ChannelConfTypeDef){
+            .Channel = ADC_CHANNEL_9,
+            .Rank = 1,
+            .SamplingTime = ADC_SAMPLETIME_239CYCLES_5
+        });
+        if (HAL_ADC_Start(&hadc1) == HAL_OK && HAL_ADC_PollForConversion(&hadc1, 100) == HAL_OK) {
+            adc_value1 = HAL_ADC_GetValue(&hadc1);
+            speed1 = (adc_value1 * 100) / 4095;
+            Set_Motor_Speed(&htim2, TIM_CHANNEL_1, speed1); // ENA (PA0, Motor 1) - Never stop
+        } else {
+            UART_Print("ADC Conversion Timeout (Motor 1)\r\n");
+        }
+
+        /* Always read proximity sensor */
+        if (!APDS9960_ReadProximity(&proximity_value)) {
+            UART_Print("Error reading proximity value\r\n");
+        }
+
+        /* Check if proximity detection should trigger process_ongoing */
+        if (!process_ongoing && proximity_value > 50) {
+            process_ongoing = 1;  // Set flag when proximity detected
+            stepper_completed = 0; // Reset stepper completion flag
+            relay_activated = 0;   // Reset relay activation flag
+            motor2_stopped_reported = 0; // Reset UART flag
+            UART_Print("Process triggered by proximity detection!\r\n");
+        }
+
+        if (!process_ongoing) {
+            /* Original process - control Motor 2 based on potentiometer and proximity */
+
+            /* Read potentiometer for Motor 2 (PA6, Channel 6) */
+            HAL_ADC_ConfigChannel(&hadc1, &(ADC_ChannelConfTypeDef){
+                .Channel = ADC_CHANNEL_6,
+                .Rank = 1,
+                .SamplingTime = ADC_SAMPLETIME_239CYCLES_5
+            });
+            if (HAL_ADC_Start(&hadc1) == HAL_OK && HAL_ADC_PollForConversion(&hadc1, 100) == HAL_OK) {
+                adc_value2 = HAL_ADC_GetValue(&hadc1);
+                speed2 = (adc_value2 * 100) / 4095;
+            } else {
+                UART_Print("ADC Conversion Timeout (Motor 2)\r\n");
+            }
+
+            /* Control Motor 2 based on proximity value */
+            if (proximity_value > 50) {
+                Set_Motor_Speed(&htim2, TIM_CHANNEL_2, 0); // Turn off Motor 2 (ENA PA1)
+                UART_Print("Motor 2 OFF (Proximity > 50)\r\n");
+            } else {
+                Set_Motor_Speed(&htim2, TIM_CHANNEL_2, speed2); // Turn on Motor 2 with pot speed
+                sprintf(buffer, "Motor 2 ON (Proximity <= 50, Speed: %u%%)\r\n", speed2);
+                UART_Print(buffer);
+            }
+
+            /* Print ADC, speed, and proximity values */
+            sprintf(buffer, "NORMAL MODE - Motor 1: ADC (PB1): %u, Speed: %u%% | Motor 2: ADC (PA6): %u, Speed: %u%% | Proximity: %u\r\n",
+                    adc_value1, speed1, adc_value2, speed2, proximity_value);
+            UART_Print(buffer);
+        } else {
+            /* Alternative process when process_ongoing is true */
+            Set_Motor_Speed(&htim2, TIM_CHANNEL_2, 0); // Turn off Motor 2 (ENA PA1)
+            if (!motor2_stopped_reported) {
+                UART_Print("Motor 2 STOPPED (process_ongoing = true)\r\n");
+                motor2_stopped_reported = 1;
+            }
+
+            /* Stepper motor: 10 steps forward */
+            if (!stepper_completed) {
+                Step_Motor(1, 10); // Forward, 10 steps
+                stepper_completed = 1;
+            }
+
+            /* Activate relay after stepper completion */
+            if (stepper_completed && !relay_activated) {
+                Activate_Relay();
+                relay_activated = 1;
+            }
+
+            /* Print status */
+            sprintf(buffer, "PROCESS MODE - Motor 1: ADC (PB1): %u, Speed: %u%% | Motor 2: OFF | Proximity: %u | Stepper: %s | Relay: %s\r\n",
+                    adc_value1, speed1, proximity_value, stepper_completed ? "Done" : "Running", relay_activated ? "ON" : "OFF");
+            UART_Print(buffer);
+        }
+
+        Blink_LED(200);
+        HAL_Delay(500); // Update every 500 ms
+    }
+}
+
+/**
+  * @brief System Clock Configuration
+  * @retval None
+  */
+void SystemClock_Config(void)
+{
+    RCC_OscInitTypeDef RCC_OscInitStruct = {0};
+    RCC_ClkInitTypeDef RCC_ClkInitStruct = {0};
+    RCC_PeriphCLKInitTypeDef PeriphClkInit = {0};
+
+    RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSE;
+    RCC_OscInitStruct.HSEState = RCC_HSE_ON;
+    RCC_OscInitStruct.HSEPredivValue = RCC_HSE_PREDIV_DIV1;
+    RCC_OscInitStruct.HSIState = RCC_HSI_ON;
+    RCC_OscInitStruct.PLL.PLLState = RCC_PLL_ON;
+    RCC_OscInitStruct.PLL.PLLSource = RCC_PLLSOURCE_HSE;
+    RCC_OscInitStruct.PLL.PLLMUL = RCC_PLL_MUL9;
+    if (HAL_RCC_OscConfig(&RCC_OscInitStruct) != HAL_OK) {
+        Error_Handler();
+    }
+
+    RCC_ClkInitStruct.ClockType = RCC_CLOCKTYPE_HCLK|RCC_CLOCKTYPE_SYSCLK
+                                |RCC_CLOCKTYPE_PCLK1|RCC_CLOCKTYPE_PCLK2;
+    RCC_ClkInitStruct.SYSCLKSource = RCC_SYSCLKSOURCE_PLLCLK;
+    RCC_ClkInitStruct.AHBCLKDivider = RCC_SYSCLK_DIV1;
+    RCC_ClkInitStruct.APB1CLKDivider = RCC_HCLK_DIV2;
+    RCC_ClkInitStruct.APB2CLKDivider = RCC_HCLK_DIV1;
+    if (HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_2) != HAL_OK) {
+        Error_Handler();
+    }
+
+    PeriphClkInit.PeriphClockSelection = RCC_PERIPHCLK_ADC;
+    PeriphClkInit.AdcClockSelection = RCC_ADCPCLK2_DIV6;
+    if (HAL_RCCEx_PeriphCLKConfig(&PeriphClkInit) != HAL_OK) {
+        Error_Handler();
+    }
+}
+
+/**
+  * @brief TIM2 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_TIM2_Init(void)
+{
+    TIM_OC_InitTypeDef sConfigOC = {0};
+
+    htim2.Instance = TIM2;
+    htim2.Init.Prescaler = 71; // 72 MHz / (71+1) = 1 MHz
+    htim2.Init.CounterMode = TIM_COUNTERMODE_UP;
+    htim2.Init.Period = 999; // 1 MHz / (999+1) = 1 kHz PWM
+    htim2.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
+    if (HAL_TIM_PWM_Init(&htim2) != HAL_OK) {
+        UART_Print("TIM2 Init Error\r\n");
+        Error_Handler();
+    }
+
+    sConfigOC.OCMode = TIM_OCMODE_PWM1;
+    sConfigOC.Pulse = 0;
+    sConfigOC.OCPolarity = TIM_OCPOLARITY_HIGH;
+    sConfigOC.OCFastMode = TIM_OCFAST_DISABLE;
+
+    if (HAL_TIM_PWM_ConfigChannel(&htim2, &sConfigOC, TIM_CHANNEL_1) != HAL_OK) {
+        UART_Print("TIM2 Channel 1 Config Error\r\n");
+        Error_Handler();
+    }
+
+    if (HAL_TIM_PWM_ConfigChannel(&htim2, &sConfigOC, TIM_CHANNEL_2) != HAL_OK) {
+        UART_Print("TIM2 Channel 2 Config Error\r\n");
+        Error_Handler();
+    }
+}
+
+/**
+  * @brief ADC1 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_ADC1_Init(void)
+{
+    hadc1.Instance = ADC1;
+    hadc1.Init.ScanConvMode = DISABLE;
+    hadc1.Init.ContinuousConvMode = DISABLE;
+    hadc1.Init.DiscontinuousConvMode = DISABLE;
+    hadc1.Init.ExternalTrigConv = ADC_SOFTWARE_START;
+    hadc1.Init.DataAlign = ADC_DATAALIGN_RIGHT;
+    hadc1.Init.NbrOfConversion = 1;
+    if (HAL_ADC_Init(&hadc1) != HAL_OK) {
+        UART_Print("ADC Init Failed\r\n");
+        Error_Handler();
+    }
+}
+
+/**
+  * @brief USART1 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_USART1_UART_Init(void)
+{
+    huart1.Instance = USART1;
+    huart1.Init.BaudRate = 9600;
+    huart1.Init.WordLength = UART_WORDLENGTH_8B;
+    huart1.Init.StopBits = UART_STOPBITS_1;
+    huart1.Init.Parity = UART_PARITY_NONE;
+    huart1.Init.Mode = UART_MODE_TX_RX;
+    huart1.Init.HwFlowCtl = UART_HWCONTROL_NONE;
+    huart1.Init.OverSampling = UART_OVERSAMPLING_16;
+    if (HAL_UART_Init(&huart1) != HAL_OK) {
+        UART_Print("USART1 Init Error\r\n");
+        Error_Handler();
+    }
+}
+
+/**
+  * @brief I2C1 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_I2C1_Init(void)
+{
+    hi2c1.Instance = I2C1;
+    hi2c1.Init.ClockSpeed = 100000;
+    hi2c1.Init.DutyCycle = I2C_DUTYCYCLE_2;
+    hi2c1.Init.OwnAddress1 = 0;
+    hi2c1.Init.AddressingMode = I2C_ADDRESSINGMODE_7BIT;
+    hi2c1.Init.DualAddressMode = I2C_DUALADDRESS_DISABLE;
+    hi2c1.Init.OwnAddress2 = 0;
+    hi2c1.Init.GeneralCallMode = I2C_GENERALCALL_DISABLE;
+    hi2c1.Init.NoStretchMode = I2C_NOSTRETCH_DISABLE;
+    if (HAL_I2C_Init(&hi2c1) != HAL_OK) {
+        UART_Print("I2C1 Init Error\r\n");
+        Error_Handler();
+    }
+}
+
+/**
+  * @brief GPIO Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_GPIO_Init(void)
+{
+    GPIO_InitTypeDef GPIO_InitStruct = {0};
+
+    __HAL_RCC_GPIOA_CLK_ENABLE();
+    __HAL_RCC_GPIOB_CLK_ENABLE();
+    __HAL_RCC_I2C1_CLK_ENABLE();
+    __HAL_RCC_USART1_CLK_ENABLE();
+    __HAL_RCC_TIM2_CLK_ENABLE();
+    __HAL_RCC_ADC1_CLK_ENABLE();
+
+    /* Motor 1 Direction Pin: PB12 (IN1) */
+    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_12, GPIO_PIN_SET);
+    GPIO_InitStruct.Pin = GPIO_PIN_12;
+    GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+    GPIO_InitStruct.Pull = GPIO_NOPULL;
+    GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+    HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
+
+    /* Motor 2 Direction Pin: PB3 (IN3) */
+    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_3, GPIO_PIN_SET);
+    GPIO_InitStruct.Pin = GPIO_PIN_3;
+    GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+    GPIO_InitStruct.Pull = GPIO_NOPULL;
+    GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+    HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
+
+    /* LED Pin: PB5 (shared with Stepper STEP) */
+    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_5, GPIO_PIN_RESET);
+    GPIO_InitStruct.Pin = GPIO_PIN_5;
+    GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+    GPIO_InitStruct.Pull = GPIO_NOPULL;
+    GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+    HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
+
+    /* Stepper Motor Pins: PB4 (DIR), PB5 (STEP) */
+    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_4, GPIO_PIN_RESET); // Direction pin
+    GPIO_InitStruct.Pin = GPIO_PIN_4;
+    GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+    GPIO_InitStruct.Pull = GPIO_NOPULL;
+    GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+    HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
+
+    /* Relay Module 01 Pin: PB10 (Low trigger relay) */
+    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_10, GPIO_PIN_SET); // Initialize HIGH (relay OFF)
+    GPIO_InitStruct.Pin = GPIO_PIN_10;
+    GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+    GPIO_InitStruct.Pull = GPIO_NOPULL;
+    GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+    HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
+
+    /* PWM Pin Motor 1: PA0 (ENA) */
+    GPIO_InitStruct.Pin = GPIO_PIN_0;
+    GPIO_InitStruct.Mode = GPIO_MODE_AF_PP;
+    GPIO_InitStruct.Pull = GPIO_NOPULL;
+    GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+    HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+
+    /* PWM Pin Motor 2: PA1 (ENA) */
+    GPIO_InitStruct.Pin = GPIO_PIN_1;
+    GPIO_InitStruct.Mode = GPIO_MODE_AF_PP;
+    GPIO_InitStruct.Pull = GPIO_NOPULL;
+    GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+    HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+
+    /* Potentiometer 1 Pin: PB1 (ADC) */
+    GPIO_InitStruct.Pin = GPIO_PIN_1;
+    GPIO_InitStruct.Mode = GPIO_MODE_ANALOG;
+    HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
+
+    /* Potentiometer 2 Pin: PA6 (ADC) */
+    GPIO_InitStruct.Pin = GPIO_PIN_6;
+    GPIO_InitStruct.Mode = GPIO_MODE_ANALOG;
+    HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+
+    /* I2C1 Pins: PB6 (SCL), PB7 (SDA) */
+    GPIO_InitStruct.Pin = GPIO_PIN_6 | GPIO_PIN_7;
+    GPIO_InitStruct.Mode = GPIO_MODE_AF_OD;
+    GPIO_InitStruct.Pull = GPIO_PULLUP;
+    GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_HIGH;
+    HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
+
+    /* USART1 Pins: PA9 (TX), PA10 (RX) */
+    GPIO_InitStruct.Pin = GPIO_PIN_9;
+    GPIO_InitStruct.Mode = GPIO_MODE_AF_PP;
+    GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_HIGH;
+    HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+
+    GPIO_InitStruct.Pin = GPIO_PIN_10;
+    GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
+    GPIO_InitStruct.Pull = GPIO_NOPULL;
+    HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+}
+
+/**
+  * @brief  This function is executed in case of error occurrence.
+  * @retval None
+  */
+void Error_Handler(void)
+{
+    __disable_irq();
+    UART_Print("System Error - Halting\r\n");
+    while (1)
+    {}
+}
+
+#ifdef  USE_FULL_ASSERT
+/**
+  * @brief  Reports the name of the source file and the source line number
+  *         where the assert_param error has occurred.
+  * @param  file: pointer to the source file name
+  * @param  line: assert_param error line source number
+  * @retval None
+  */
+void assert_failed(uint8_t *file, uint32_t line)
+{}
+#endif /* USE_FULL_ASSERT */
